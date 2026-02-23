@@ -14,7 +14,7 @@ import datetime, re
 # ================================
 # CONFIG
 # ================================
-MIC_DEVICE = "hw:1,0"        # ✅ USB mic
+MIC_DEVICE = "hw:2,0"        # ✅ USB mic
 SAMPLE_RATE = 48000
 RECORD_SECONDS = 6
 
@@ -54,7 +54,7 @@ class VideoPlayer(tk.Tk):
             fg="white",
             bg="black",
             command=self.activate,
-            bd=0,
+            bd=0,"hw:2,0" 
             activeforeground="cyan"
         )
         self.btn.place(relx=0.5, rely=0.5, anchor="center")
@@ -246,7 +246,7 @@ def answer_command(cmd: str) -> str:
 # TEXT TO SPEECH
 # ================================
 async def tts_run(text, file):
-    voice = edge_tts.Communicate(text, voice="en-IN-NeerjaNeural")
+    voice = edge_tts.Communicate(text, voice="en-US-JennyNeural")
     await voice.save(file)
 
 def speak_text(text):
