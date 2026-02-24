@@ -3,10 +3,10 @@ import warnings
 warnings.filterwarnings("ignore")
 
 import os
+import re
 os.environ["OPENCV_FFMPEG_THREAD_COUNT"] = "1"
 
 import sounddevice as sd
-import requests
 import wave
 import tempfile
 import threading
@@ -15,23 +15,28 @@ from PIL import Image, ImageTk
 import cv2
 import subprocess
 import numpy as np
+import requests
+import base64
+
+from sarvamai import SarvamAI
 
 # ================================
-# AUTO MIC DETECTION
+# AUDIO CONFIG
 # ================================
 def find_input_device():
     devices = sd.query_devices()
     print("\n🎙 Available Audio Devices:\n")
-
     valid_inputs = []
+
     for i, d in enumerate(devices):
-        print(f"{i}: {d['name']}  (inputs={d['max_input_channels']})")
+        print(f"{i}: {d['name']} (inputs={d['max_input_channels']})")
         if d["max_input_channels"] > 0:
             valid_inputs.append(i)
 
     if not valid_inputs:
         raise RuntimeError("❌ No microphone found!")
 
+    print(f"\n✅ Using input device: {valid_inputs[0]}\n")
     return valid_inputs[0]
 
 MIC_DEVICE = find_input_device()
@@ -41,13 +46,14 @@ def detect_samplerate(device):
     for rate in [48000, 44100, 32000, 16000]:
         try:
             sd.check_input_settings(device=device, samplerate=rate)
+            print(f"✅ Using samplerate: {rate}")
             return rate
         except:
             pass
     raise RuntimeError("❌ No supported samplerate")
 
 SAMPLE_RATE = detect_samplerate(MIC_DEVICE)
-RECORD_SECONDS = 3.0
+RECORD_SECONDS = 4.0
 
 sd.default.device = (MIC_DEVICE, None)
 sd.default.samplerate = SAMPLE_RATE
@@ -57,15 +63,22 @@ sd.default.dtype = "int16"
 # ================================
 # SERVER
 # ================================
-AI_SERVER_URL = "http://10.212.131.128:8000/ask"
+AI_SERVER_URL = "http://10.174.28.128:8000/ask"
 
 # ================================
-# ELEVENLABS
+# SARVAM CONFIG
 # ================================
-ELEVEN_API_KEY = os.getenv("ELEVEN_API_KEY")
-VOICE_ID = "amiAXapsDOAiHJqbsAZj"
-TTS_URL = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE_ID}"
-STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+SARVAM_API_KEY = os.getenv("SARVAM_API_KEY")
+if not SARVAM_API_KEY:
+    raise RuntimeError("❌ Set SARVAM_API_KEY first")
+
+sarvam_client = SarvamAI(api_subscription_key=SARVAM_API_KEY)
+
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+HEADERS = {
+    "api-subscription-key": SARVAM_API_KEY,
+    "Content-Type": "application/json"
+}
 
 # ================================
 # VIDEO UI
@@ -123,7 +136,7 @@ class VideoPlayer(tk.Tk):
         self.after(33, self.animate)
 
 # ================================
-# AUDIO
+# RECORD AUDIO
 # ================================
 def record_audio():
     print("🎙 Recording...")
@@ -134,88 +147,122 @@ def record_audio():
         dtype="int16"
     )
     sd.wait()
+
+    # better silence threshold
+    if np.max(np.abs(audio)) < 120:
+        print("⚠️ Silence detected")
+        return None
+
     return audio.flatten()
 
 # ================================
-# STT (FORCE ENGLISH)
+# SARVAM STT
 # ================================
 def transcribe(audio):
     if audio is None or len(audio) == 0:
         return ""
 
-    f = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-    with wave.open(f.name, "wb") as wf:
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+
+    with wave.open(tmp.name, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(SAMPLE_RATE)
         wf.writeframes(audio.tobytes())
 
     try:
-        with open(f.name, "rb") as file:
-            r = requests.post(
-                STT_URL,
-                headers={"xi-api-key": ELEVEN_API_KEY},
-                files={"file": ("audio.wav", file, "audio/wav")},
-                data={
-                    "model_id": "scribe_v1",
-                    "language": "en",      # 👈 FORCE ENGLISH
-                    "normalize": True
-                },
-                timeout=30
+        with open(tmp.name, "rb") as audio_file:
+            response = sarvam_client.speech_to_text.transcribe(
+                file=audio_file,
+                model="saaras:v3",
+                language_code="unknown",
+                mode="transcribe"
             )
-        if r.status_code == 200:
-            return r.json().get("text", "")
-    finally:
-        os.remove(f.name)
 
-    return ""
+        transcript = getattr(response, "transcript", "") or ""
+        print("STT:", transcript)
+        return transcript.strip()
+
+    except Exception as e:
+        print("❌ STT error:", e)
+        return ""
+
+    finally:
+        os.remove(tmp.name)
 
 # ================================
-# SERVER
+# ASK SERVER
 # ================================
 def ask_server(text):
+    if not text.strip():
+        return "Mujhe awaaz clear nahi mili, phir se boliye."
+
     try:
         r = requests.post(AI_SERVER_URL, json={"text": text}, timeout=20)
-        return r.json().get("reply", "")
+        return r.json().get("reply", "Sorry, samajh nahi aaya.")
     except Exception:
-        return "Sorry, I cannot reach my brain."
+        return "Server se connect nahi ho pa raha."
 
 # ================================
-# TTS
+# SMART TTS LANGUAGE
+# ================================
+def detect_tts_language(text):
+    text = text.lower()
+
+    # detect Hinglish/Hindi words
+    if re.search(r"\b(main|mera|naam|kaise|aap|hai|hoon|bolo|kya)\b", text):
+        return "hi-IN"
+
+    return "en-IN"
+
+# ================================
+# SARVAM TTS
 # ================================
 def speak(text):
     if not text.strip():
         return
 
-    r = requests.post(
-        TTS_URL,
-        headers={
-            "xi-api-key": ELEVEN_API_KEY,
-            "Content-Type": "application/json",
-            "Accept": "audio/mpeg"
-        },
-        json={"text": text, "model_id": "eleven_monolingual_v1"},
-        timeout=30
-    )
+    lang = detect_tts_language(text)
 
-    if r.status_code != 200:
-        return
+    payload = {
+        "inputs": [text],
+        "target_language_code": lang,
+        "speaker": "pooja",
+        "model": "bulbul:v3"
+    }
 
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-    tmp.write(r.content)
-    tmp.close()
-    subprocess.run(["mpg123", "-q", tmp.name])
-    os.remove(tmp.name)
+    try:
+        r = requests.post(SARVAM_TTS_URL, headers=HEADERS, json=payload)
+        r.raise_for_status()
+
+        audio_base64 = r.json()["audios"][0]
+        audio_bytes = base64.b64decode(audio_base64)
+
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+        tmp.write(audio_bytes)
+        tmp.close()
+
+        if subprocess.call(["which", "aplay"], stdout=subprocess.DEVNULL) == 0:
+            subprocess.run(["aplay", tmp.name])
+        elif subprocess.call(["which", "ffplay"], stdout=subprocess.DEVNULL) == 0:
+            subprocess.run(["ffplay", "-nodisp", "-autoexit", tmp.name])
+        else:
+            subprocess.run(["mpg123", tmp.name])
+
+        os.remove(tmp.name)
+
+    except Exception as e:
+        print("❌ TTS error:", e)
 
 # ================================
-# MAIN FLOW (THREAD SAFE UI)
+# MAIN FLOW
 # ================================
 def run_flow(app):
-
     app.after(0, app.set_state, "listening")
-    audio = record_audio()
 
+    audio = record_audio()
     text = transcribe(audio)
+
     print("USER:", text)
 
     reply = ask_server(text)
@@ -231,6 +278,7 @@ def run_flow(app):
 # START
 # ================================
 if __name__ == "__main__":
+
     videos = {
         "idle": "aarya_idle.mp4",
         "listening": "aarya_listening.mp4",
@@ -244,4 +292,5 @@ if __name__ == "__main__":
         threading.Thread(target=run_flow, args=(app,), daemon=True).start()
 
     app.btn.config(command=start)
+
     app.mainloop()

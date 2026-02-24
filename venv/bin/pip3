@@ -1,4 +1,4 @@
-#!/home/voicebot/aarya_voicebot/venv/bin/python3
+#!/home/aarya/aarya_voicebot/venv/bin/python
 # -*- coding: utf-8 -*-
 import re
 import sys
